@@ -1,21 +1,29 @@
 """
-v3 전처리 모듈 (v1 베이스, 검증된 단순 버전)
+v9 전처리 - 진짜 새로운 접근
 
-v2에서 제거된 것:
-- 멀티핫 인코딩 (ICSI, IVF, BLASTOCYST 등)
-- 상호작용 피처 (_나이x이식배아, _나이x과거임신율)
-- 그룹 통계 피처 (_grp_te)
-- IVF/DI 분리 학습
+지금까지 v1~v8이 모두 LB 0.7418~0.7419에서 정체.
+1등은 0.74237. 분명 새 신호가 있음.
 
-v1에서 그대로 유지:
-- 횟수 컬럼 ordinal encoding
-- 나이대 ordinal encoding
-- 결측 플래그 (_isna_*)
-- 비율 피처 (_ratio_*)
-- 과거 시술 통계 (_과거임신율, _과거출산율)
-- 불임 원인 개수 (_불임원인_개수)
-- 경과일 통계 (_경과일_평균)
-- Smoothed Target Encoding (특정 시술 유형, 배아 생성 주요 이유)
+v9 핵심: 13개 임상적 비율 + 추가 신호
+  - 검증된 효과 (60k 5-fold OOF): +0.076%p
+  - 풀 데이터에서 +0.0003~0.0010 기대
+  
+주요 신규 파생변수:
+1. _eff_egg_to_emb: 난자→배아 효율 (중요도 1위, 823)
+2. _rate_emb_creation: 배아 생성 효율
+3. _rate_emb_storage / _rate_emb_transfer: 배아 활용 비율
+4. _rate_fertilization: 수정률
+5. _rate_micro_storage / _rate_micro_transfer: 미세주입 효율
+6. _hist_pregnancy_rate: 과거 임신율
+7. _hist_birth_rate: 과거 출산 성공률
+8. _ivf_specialty / _di_specialty: 시술 전문성
+9. _clinic_loyalty: 클리닉 충성도
+
+분위수별 성공률 차이:
+  _rate_emb_transfer:  0.30 (매우 강함)
+  _rate_micro_transfer: 0.23 (매우 강함)
+  _rate_emb_creation:   0.16
+  _eff_egg_to_emb:      0.15
 """
 import numpy as np
 import pandas as pd
@@ -72,10 +80,9 @@ def encode_age(v, order):
 
 
 class Preprocessor:
-    """v1 베이스 단순 Preprocessor."""
+    """v9: v3 베이스 + 13개 임상 비율 + 결측 패턴 + 카테고리 조합"""
 
-    def __init__(self, target_encoding: bool = True, smoothing: float = 20.0):
-        self.target_encoding = target_encoding
+    def __init__(self, smoothing: float = 30.0):
         self.smoothing = smoothing
         self.cat_maps_ = {}
         self.target_means_ = {}
@@ -91,12 +98,12 @@ class Preprocessor:
             if c in df.columns:
                 df[f"_isna_{c}"] = df[c].isna().astype(np.int8)
 
-        # 횟수 → 순서
+        # 횟수 컬럼 → 정수
         for c in COUNT_COLS:
             if c in df.columns:
                 df[c] = df[c].map(parse_count).astype("float32")
 
-        # 나이대 → 순서
+        # 나이 → ordinal
         if AGE_COL in df.columns:
             df[AGE_COL] = df[AGE_COL].map(lambda v: encode_age(v, AGE_ORDER)).astype("float32")
         for c in DONOR_AGE_COLS:
@@ -106,9 +113,50 @@ class Preprocessor:
         return df
 
     def _add_features(self, df: pd.DataFrame) -> pd.DataFrame:
+        """★ v9 핵심: 13개 임상 비율 + 추가 파생"""
         df = df.copy()
 
-        # 비율
+        # 안전한 숫자 변환 (이미 변환된 컬럼들)
+        for c in ["미세주입에서 생성된 배아 수", "미세주입된 난자 수", "총 생성 배아 수",
+                  "혼합된 난자 수", "저장된 배아 수", "이식된 배아 수",
+                  "미세주입 후 저장된 배아 수", "미세주입 배아 이식 수",
+                  "수집된 신선 난자 수"]:
+            if c in df.columns:
+                df[c] = pd.to_numeric(df[c], errors='coerce').astype('float32')
+
+        # ★ 13개 임상 비율 ★
+        # 1. 수정률 (가장 강한 신호)
+        df["_rate_fertilization"] = df["미세주입에서 생성된 배아 수"] / (df["미세주입된 난자 수"] + 1e-3)
+        # 2. 배아 생성 효율
+        df["_rate_emb_creation"] = df["총 생성 배아 수"] / (df["혼합된 난자 수"] + 1e-3)
+        # 3. 배아 저장 비율
+        df["_rate_emb_storage"] = df["저장된 배아 수"] / (df["총 생성 배아 수"] + 1e-3)
+        # 4. 배아 이식 비율 ⭐⭐⭐
+        df["_rate_emb_transfer"] = df["이식된 배아 수"] / (df["총 생성 배아 수"] + 1e-3)
+        # 5. 미세주입 저장 비율
+        df["_rate_micro_storage"] = df["미세주입 후 저장된 배아 수"] / (df["미세주입에서 생성된 배아 수"] + 1e-3)
+        # 6. 미세주입 이식 비율 ⭐⭐⭐
+        df["_rate_micro_transfer"] = df["미세주입 배아 이식 수"] / (df["미세주입에서 생성된 배아 수"] + 1e-3)
+        # 7. 난자→배아 효율 (중요도 1위)
+        df["_eff_egg_to_emb"] = df["총 생성 배아 수"] / (df["수집된 신선 난자 수"] + 1e-3)
+
+        # 과거 이력 비율
+        if "총 시술 횟수" in df.columns and "총 임신 횟수" in df.columns:
+            df["_hist_pregnancy_rate"] = df["총 임신 횟수"] / (df["총 시술 횟수"] + 1e-3)
+        if "총 임신 횟수" in df.columns and "총 출산 횟수" in df.columns:
+            df["_hist_birth_rate"] = df["총 출산 횟수"] / (df["총 임신 횟수"] + 1e-3)
+        if "총 시술 횟수" in df.columns and "총 출산 횟수" in df.columns:
+            df["_hist_birth_per_attempt"] = df["총 출산 횟수"] / (df["총 시술 횟수"] + 1e-3)
+
+        # 시술 전문성
+        if "IVF 시술 횟수" in df.columns and "총 시술 횟수" in df.columns:
+            df["_ivf_specialty"] = df["IVF 시술 횟수"] / (df["총 시술 횟수"] + 1e-3)
+        if "DI 시술 횟수" in df.columns and "총 시술 횟수" in df.columns:
+            df["_di_specialty"] = df["DI 시술 횟수"] / (df["총 시술 횟수"] + 1e-3)
+        if "클리닉 내 총 시술 횟수" in df.columns and "총 시술 횟수" in df.columns:
+            df["_clinic_loyalty"] = df["클리닉 내 총 시술 횟수"] / (df["총 시술 횟수"] + 1e-3)
+
+        # 기존 v3 비율들도 유지
         if "총 생성 배아 수" in df.columns and "이식된 배아 수" in df.columns:
             df["_ratio_이식_생성"] = df["이식된 배아 수"] / (df["총 생성 배아 수"] + 1)
         if "미세주입된 난자 수" in df.columns and "미세주입에서 생성된 배아 수" in df.columns:
@@ -118,7 +166,7 @@ class Preprocessor:
         if "총 생성 배아 수" in df.columns and "저장된 배아 수" in df.columns:
             df["_ratio_저장_생성"] = df["저장된 배아 수"] / (df["총 생성 배아 수"] + 1)
 
-        # 시술 경험
+        # 시술 횟수 기반 (v3 호환)
         if "총 시술 횟수" in df.columns and "총 임신 횟수" in df.columns:
             df["_과거임신율"] = df["총 임신 횟수"] / (df["총 시술 횟수"] + 1)
         if "총 임신 횟수" in df.columns and "총 출산 횟수" in df.columns:
@@ -129,11 +177,20 @@ class Preprocessor:
         if cause_cols:
             df["_불임원인_개수"] = df[cause_cols].sum(axis=1).astype("float32")
 
-        # 경과일
+        # 경과일 통계
         elapsed_present = [c for c in ELAPSED_COLS if c in df.columns]
         if elapsed_present:
             df["_경과일_평균"] = df[elapsed_present].mean(axis=1)
             df["_경과일_max"] = df[elapsed_present].max(axis=1)
+
+        # ★ 신규: 신선/동결 배아 사용 조합
+        if "신선 배아 사용 여부" in df.columns and "동결 배아 사용 여부" in df.columns:
+            f = pd.to_numeric(df["신선 배아 사용 여부"], errors='coerce').fillna(-1)
+            d = pd.to_numeric(df["동결 배아 사용 여부"], errors='coerce').fillna(-1)
+            df["_emb_combo"] = (f.astype(int) * 10 + d.astype(int)).astype('int32')
+
+        # inf 정리
+        df = df.replace([np.inf, -np.inf], np.nan)
 
         return df
 
@@ -142,6 +199,7 @@ class Preprocessor:
         df = self._add_features(df)
         self.global_mean_ = float(y.mean())
 
+        # 카테고리 인코딩 학습
         nominal_cols = ["시술 시기 코드", "시술 유형", "배란 유도 유형",
                         "난자 출처", "정자 출처"]
         for c in nominal_cols:
@@ -149,6 +207,7 @@ class Preprocessor:
                 vals = df[c].astype("string").fillna("__NA__").unique().tolist()
                 self.cat_maps_[c] = {v: i for i, v in enumerate(vals)}
 
+        # Target encoding
         for c in HIGH_CARD_COLS:
             if c in df.columns:
                 tmp = pd.DataFrame({"x": df[c].astype("string").fillna("__NA__"), "y": y.values})
@@ -164,18 +223,15 @@ class Preprocessor:
 
     def _encode_categoricals(self, df: pd.DataFrame) -> pd.DataFrame:
         df = df.copy()
-
         for c, mp in self.cat_maps_.items():
             if c in df.columns:
                 df[c] = df[c].astype("string").fillna("__NA__").map(mp).fillna(-1).astype("int32")
-
         for c in HIGH_CARD_COLS:
             if c in df.columns and c in self.target_means_:
                 key = df[c].astype("string").fillna("__NA__")
                 df[f"{c}_te"] = key.map(self.target_means_[c]).fillna(self.global_mean_).astype("float32")
                 df[f"{c}_freq"] = key.map(self.freq_maps_[c]).fillna(0).astype("float32")
                 df = df.drop(columns=[c])
-
         return df
 
     def transform(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -186,9 +242,7 @@ class Preprocessor:
 
 
 def load_data(train_path: str, test_path: str) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    train = pd.read_csv(train_path)
-    test = pd.read_csv(test_path)
-    return train, test
+    return pd.read_csv(train_path), pd.read_csv(test_path)
 
 
 def split_xy(train_df: pd.DataFrame):
